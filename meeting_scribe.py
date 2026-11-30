@@ -40,7 +40,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDia
                                QTextBrowser, QToolButton, QVBoxLayout, QWidget)
 
 APP_NAME = "Meeting Scribe"
-VERSION = "1.4.1"
+VERSION = "1.5.0"
 SR = 16000
 
 _HERE = Path(sys.argv[0]).resolve().parent
@@ -77,8 +77,6 @@ DEFAULTS = {
     "open_at_login": True,
     "inperson_mic_uid": "auto",
     "mode": "online",
-    "engine": "claude",
-    "ollama_model": "qwen3:4b-instruct-2507-q4_K_M",
 }
 LOGIN_PLIST = Path.home() / "Library" / "LaunchAgents" / "com.krishoffman.meetingscribe.plist"
 IN_BUNDLE = _HERE.name == "Resources"
@@ -88,6 +86,8 @@ def load_config() -> dict:
     cfg = dict(DEFAULTS)
     try:
         cfg.update(json.loads(CONFIG_PATH.read_text()))
+        for k in ("engine", "ollama_model"):   # left over from the Ollama option (removed in 1.5)
+            cfg.pop(k, None)
     except Exception:
         pass
     return cfg
@@ -671,21 +671,7 @@ def claude_binary() -> str | None:
     return shutil.which("claude")
 
 
-LLM = {"engine": "claude", "ollama_model": DEFAULTS["ollama_model"]}   # set from the config by the window
-
-
-def short_model(m: str) -> str:
-    return re.sub(r"-q\d\w*$", "", m)   # qwen3:30b-a3b-instruct-2507-q4_K_M → qwen3:30b-a3b-instruct-2507
-
-
-def engine_name() -> str:
-    return f"{short_model(LLM['ollama_model'])} (local)" if LLM["engine"] == "ollama" else "Claude"
-
-
 def run_claude(prompt: str, you: str, model: str = "", timeout: int = 300, system: str | None = None) -> str:
-    """Ask the selected summarizer: Claude Code, or a local Ollama model (the Claude model name is ignored)."""
-    if LLM["engine"] == "ollama":
-        return run_ollama(prompt, system or SYSTEM_PROMPT.format(you=you), LLM["ollama_model"], timeout)
     exe = claude_binary()
     if not exe:
         raise RuntimeError("Claude Code (claude) not found on PATH")
@@ -702,96 +688,6 @@ def run_claude(prompt: str, you: str, model: str = "", timeout: int = 300, syste
     if r.returncode != 0 or not r.stdout.strip():
         raise RuntimeError((r.stderr or r.stdout or f"claude exited {r.returncode}").strip()[:600])
     return r.stdout.strip()
-
-
-# ---------------------------------------------------------------- local models (Ollama)
-
-OLLAMA_URL = "http://127.0.0.1:11434"
-
-
-def _ollama(path: str, body: dict | None = None, timeout: float = 5) -> dict:
-    req = urllib.request.Request(OLLAMA_URL + path, data=None if body is None else json.dumps(body).encode(),
-                                 headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return json.loads(r.read())
-
-
-def ollama_installed() -> bool:
-    return shutil.which("ollama") is not None
-
-
-def ollama_up() -> bool:
-    try:
-        _ollama("/api/version", timeout=1.5)
-        return True
-    except Exception:  # noqa: BLE001
-        return False
-
-
-def ollama_models() -> list[str]:
-    try:
-        return sorted(m["name"] for m in _ollama("/api/tags", timeout=1.5).get("models", []))
-    except Exception:  # noqa: BLE001
-        return []
-
-
-def ensure_ollama() -> None:
-    if ollama_up():
-        return
-    exe = shutil.which("ollama")
-    if not exe:
-        raise RuntimeError("Ollama is not installed (brew install ollama). Or switch “Summarize with” to Claude.")
-    subprocess.Popen([exe, "serve"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-    for _ in range(40):
-        time.sleep(0.5)
-        if ollama_up():
-            return
-    raise RuntimeError("Ollama did not start. Try `brew services restart ollama`, or switch to Claude.")
-
-
-def _http_error(e: urllib.error.HTTPError) -> str:
-    try:
-        return json.loads(e.read()).get("error") or str(e)
-    except Exception:  # noqa: BLE001
-        return str(e)
-
-
-def run_ollama(prompt: str, system: str, model: str, timeout: int) -> str:
-    ensure_ollama()
-    try:
-        info = _ollama("/api/show", {"model": model}, timeout=15)
-    except urllib.error.HTTPError as e:
-        if e.code == 404:
-            raise RuntimeError(f"The local model {model} isn't downloaded. In Terminal: ollama pull {model}")
-        raise RuntimeError(f"Ollama: {_http_error(e)}")
-    ctx_max = next((int(v) for k, v in (info.get("model_info") or {}).items() if k.endswith(".context_length")), 32768)
-    need = (len(system) + len(prompt)) // 3 + 4096   # ~3 chars per token (conservative) + room for the answer
-    if need > ctx_max:
-        raise RuntimeError(f"This is too long for {model} (about {need:,} tokens; it holds {ctx_max:,}). "
-                           "Switch “Summarize with” to Claude for this one.")
-    # think=False is not honored by every model/Ollama pair (Qwen3 hybrid then reasons in the answer text), so a
-    # reasoning model gets think=True, which keeps its reasoning in a separate field that is dropped
-    body = {"model": model, "stream": False, "keep_alive": "15m",
-            "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}],
-            "options": {"num_ctx": min(ctx_max, max(8192, -(-need // 4096) * 4096)), "temperature": 0.2}}
-    if "thinking" in (info.get("capabilities") or []):
-        body["think"] = True
-    try:
-        r = _ollama("/api/chat", body, timeout=timeout)
-    except urllib.error.HTTPError as e:
-        raise RuntimeError(f"Ollama: {_http_error(e)}")
-    except (TimeoutError, socket.timeout):
-        raise RuntimeError(f"{model} did not answer within {timeout} s")
-    except urllib.error.URLError as e:
-        raise RuntimeError(f"Ollama stopped responding: {e.reason}")
-    text = (r.get("message") or {}).get("content", "")
-    if "</think>" in text:   # reasoning leaked into the answer: keep only what follows it
-        text = text.rsplit("</think>", 1)[1]
-    text = text.strip()
-    text = re.sub(r"^```(?:markdown|md)?\s*\n(.*?)\n```\s*$", r"\1", text, flags=re.S).strip()
-    if not text:
-        raise RuntimeError(f"{model} returned an empty answer")
-    return text
 
 
 class Job(QThread):
@@ -1034,8 +930,7 @@ def write_summary(progress, session: Path, meta: dict, lines: list[str], cfg: di
     you = cfg.get("your_name") or "Me"
     if not lines:
         raise RuntimeError("The transcript is empty: nothing to summarize")
-    progress(f"Summarizing with {engine_name()}…")
-    by = engine_name()
+    progress("Summarizing with Claude…")
     text = run_claude(SUMMARY_PROMPT.format(you=you, title=meta.get("title") or "(untitled)", date=meta.get("date", ""),
                                             duration=meta.get("duration", ""), transcript="\n".join(lines)),
                       you, cfg.get("summary_model", ""), timeout=600)
@@ -1044,7 +939,7 @@ def write_summary(progress, session: Path, meta: dict, lines: list[str], cfg: di
     if docx.exists() and (any(session.glob("~$*.docx")) or not md_path.exists()
                           or docx.stat().st_mtime > md_path.stat().st_mtime + 5):
         docx = session / f"summary (updated {datetime.now():%Y-%m-%d %H%M}).docx"
-    md = f"# {meta.get('title') or 'Meeting'}: summary\n\n{meta.get('date', '')} · {meta.get('duration', '')} · summarized by {by}\n\n{text}\n"
+    md = f"# {meta.get('title') or 'Meeting'}: summary\n\n{meta.get('date', '')} · {meta.get('duration', '')} · summarized by Claude\n\n{text}\n"
     save_md_docx(md_path, docx, md)
     return {"summary": md}
 
@@ -1112,8 +1007,7 @@ _SUBJ_PREFIX = re.compile(r"^\s*((re|fw|fwd|aw|wg|sv)\s*(\[\d+\])?\s*:\s*)+", re
 
 def write_email_summary(progress, thread: str, focus: str, cfg: dict, folder: str | None = None) -> dict:
     you = cfg.get("your_name") or "Me"
-    progress(f"Summarizing the email thread with {engine_name()}…")
-    by = engine_name()
+    progress("Summarizing the email thread with Claude…")
     text = run_claude(EMAIL_PROMPT.format(you=you, thread=thread,
                                           focus=EMAIL_FOCUS.format(you=you, q=focus) if focus else ""),
                       you, cfg.get("summary_model", ""), timeout=600, system=EMAIL_SYSTEM.format(you=you))
@@ -1146,7 +1040,7 @@ def write_email_summary(progress, thread: str, focus: str, cfg: dict, folder: st
                           or docx.stat().st_mtime > md_path.stat().st_mtime + 5):
         docx = out / f"summary (updated {now:%Y-%m-%d %H%M}).docx"
     asked = f" · asked: {focus}" if focus else ""
-    md = f"# {subject}: email summary\n\nSummarized {now:%A, %B %-d, %Y %-I:%M %p} by {by}{asked}\n\n{text}\n"
+    md = f"# {subject}: email summary\n\nSummarized {now:%A, %B %-d, %Y %-I:%M %p} by Claude{asked}\n\n{text}\n"
     save_md_docx(md_path, docx, md)
     return {"folder": str(out), "summary": md, "subject": subject}
 
@@ -1287,16 +1181,6 @@ class SettingsDialog(QDialog):
         self.cu_min.setValue(int(cfg["catchup_minutes"]))
         form.addRow("Catch-up covers last", self.cu_min)
 
-        self.ollama_model = QComboBox()
-        self.ollama_model.setEditable(True)
-        for m in ollama_models():
-            self.ollama_model.addItem(m)
-        self.ollama_model.setCurrentText(cfg.get("ollama_model") or DEFAULTS["ollama_model"])
-        self.ollama_model.setToolTip("Used when “Summarize with” (bottom right of the window) is set to Local.\n"
-                                     "The list shows models already downloaded with Ollama.")
-        if ollama_installed():
-            form.addRow("Local model (Ollama)", self.ollama_model)
-
         self.vocab = QLineEdit(cfg["vocabulary"])
         self.vocab.setPlaceholderText("Names, acronyms, part numbers: helps the transcriber spell them")
         form.addRow("Vocabulary", self.vocab)
@@ -1325,8 +1209,7 @@ class SettingsDialog(QDialog):
                  summary_model=self.sum_model.currentData() or "", catchup_model=self.cu_model.currentData() or "",
                  catchup_minutes=self.cu_min.value(), vocabulary=self.vocab.text().strip(),
                  start_muted=self.start_muted.isChecked(), open_at_login=self.login.isChecked(),
-                 inperson_mic_uid=self.inperson_mic.currentData(),
-                 ollama_model=self.ollama_model.currentText().strip() or DEFAULTS["ollama_model"])
+                 inperson_mic_uid=self.inperson_mic.currentData())
         return c
 
 
@@ -1470,7 +1353,7 @@ class SpeakersDialog(QDialog):
             return
         lines = merged_lines(self.data["segments"], self.data["marks"], self.you, {})
         base = self.status.text()
-        self.status.setText(base + f"  Asking {engine_name()} who's who…")
+        self.status.setText(base + "  Asking Claude who's who…")
         job = Job(suggest_names, lines, self.you, self.cfg.get("catchup_model", ""), self.in_person)
         job.done.connect(lambda d, b=base: self._suggested(d, b))
         job.failed.connect(lambda _e, b=base: self.status.setText(b))
@@ -1763,41 +1646,7 @@ class MainWindow(QMainWindow):
 
         self.status_lbl = QLabel()
         self.statusBar().addWidget(self.status_lbl, 1)
-        engine_lbl = QLabel("Summarize with")
-        self.statusBar().addPermanentWidget(engine_lbl)
-        self.engine_box = QComboBox()
-        self.engine_box.addItem("Claude", "claude")
-        self.engine_box.addItem("Local", "ollama")
-        self.engine_box.setToolTip("Claude: Claude Code, best quality, needs the internet.\n"
-                                   "Local: an Ollama model on this Mac. Nothing leaves the Mac. "
-                                   "Pick the model in Settings.\nApplies to summaries, email threads, "
-                                   "catch-ups and speaker-name suggestions.")
-        self.engine_box.currentIndexChanged.connect(self._engine_changed)
-        self.statusBar().addPermanentWidget(self.engine_box)
-        local_ok = ollama_installed()   # without Ollama there is nothing to choose: Claude only, no toggle
-        engine_lbl.setVisible(local_ok)
-        self.engine_box.setVisible(local_ok)
-        self._sync_engine()
         self.setCentralWidget(root)
-
-    def _sync_engine(self):
-        LLM.update(engine=self.cfg.get("engine", "claude") if ollama_installed() else "claude", ollama_model=self.cfg.get("ollama_model")
-                   or DEFAULTS["ollama_model"])
-        self.engine_box.blockSignals(True)
-        self.engine_box.setItemText(1, f"Local · {short_model(LLM['ollama_model'])}")
-        self.engine_box.setCurrentIndex(max(0, self.engine_box.findData(LLM["engine"])))
-        self.engine_box.blockSignals(False)
-
-    def _engine_changed(self, _i=None):
-        self.cfg["engine"] = self.engine_box.currentData()
-        save_config(self.cfg)
-        self._sync_engine()
-        if LLM["engine"] == "ollama" and LLM["ollama_model"] not in ollama_models():
-            why = ("Ollama isn't running or isn't installed" if not ollama_up()
-                   else f"{LLM['ollama_model']} isn't downloaded yet (ollama pull {LLM['ollama_model']})")
-            self.set_status(f"Local summaries selected, but {why}")
-        else:
-            self.set_status(f"Summaries now use {engine_name()}")
 
     def _build_email_tab(self):
         self.email_tab = QWidget()
@@ -2209,7 +2058,7 @@ class MainWindow(QMainWindow):
         lines = merged_lines(segs, marks, self.cfg["your_name"])
         prompt = CATCHUP_PROMPT.format(you=self.cfg["your_name"], minutes=minutes, transcript="\n".join(lines))
         self.catchup_btn.setEnabled(False)
-        self._show_catchup(f"<i>Asking {engine_name()}…</i>", html=True)
+        self._show_catchup("<i>Asking Claude…</i>", html=True)
         job = Job(lambda _p: run_claude(prompt, self.cfg["your_name"], self.cfg["catchup_model"], timeout=120))
         job.done.connect(lambda txt: self._show_catchup(txt, md=True))
         job.failed.connect(lambda e: self._show_catchup(f"Catch-up failed: {e}"))
@@ -2478,7 +2327,7 @@ class MainWindow(QMainWindow):
         focus = self.email_focus.text().strip()
         # same thread again (e.g. a new question about it): update its folder instead of making another
         folder = self.email_last["folder"] if self.email_last and self.email_last["thread"] == thread else None
-        self.email_out.setHtml(f"<i>Asking {engine_name()}…</i>")
+        self.email_out.setHtml("<i>Asking Claude…</i>")
         job = Job(write_email_summary, thread, focus, dict(self.cfg), folder)
         self.email_job = job
         self._email_sync()
@@ -2667,7 +2516,6 @@ class MainWindow(QMainWindow):
             self._sync_login_item()
             self.you_bar.label = self.cfg["your_name"][:6] or "You"
             self.you_bar.update()
-            self._sync_engine()
             if self.state == self.IDLE:
                 self._set_state(self.IDLE)
 

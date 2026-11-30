@@ -10,7 +10,7 @@ It runs entirely on your Mac. No bot joins the call, and it does not use Zoom's 
 - **Live transcription:** whisper.cpp (`whisper-server`, large-v3-turbo q5_0 + Silero VAD) on short segments, so each one falls inside a single speaker's turn. An optional vocabulary field helps it spell names and part numbers.
 - **Speakers:** after Stop, sherpa-onnx (pyannote segmentation 3.0 + WeSpeaker ResNet34) labels the voices Person 1, 2, …. The Speakers dialog lets you name them (with suggested names), play a clip of each voice, and regroup with a known head count. Giving two groups the same name merges them.
 - **During a meeting:** Mute mic (records silence, so the tracks stay aligned), Flag, Notes, and "Catch me up" (a summary of the last few minutes).
-- **Summary:** `claude -p` (Claude Code, on your subscription) writes `summary.md` and `summary.docx`. A `.docx` you have opened or edited is never overwritten. If Ollama is installed, a "Summarize with" toggle also lets you use a local model (see below).
+- **Summary:** `claude -p` (Claude Code, on your subscription) writes `summary.md` and `summary.docx`. A `.docx` you have opened or edited is never overwritten.
 - **Email threads:** paste a thread into the Email thread tab, or choose "Summarize Copied Email" from the menu-bar icon. The summary covers the bottom line, what is waiting on you, decisions, action items, open questions, a timeline and key details. It can also answer a question you ask about the thread.
 - **Always available:** runs in the menu bar and can open at login. "Transcribe Audio File…" handles recordings made elsewhere, such as on a phone.
 
@@ -34,17 +34,6 @@ These use Carbon (`capture/hotkeys.swift`), so they need no Accessibility permis
 - [Claude Code](https://claude.com/claude-code) on your `PATH`, for summaries
 
 The speech, VAD and speaker models (about 0.6 GB in total) download automatically on first use to `~/Library/Application Support/Meeting Scribe/models`.
-
-### Optional: local summaries with Ollama
-
-You don't need Ollama. Without it, the app uses Claude and doesn't show the "Summarize with" toggle. If you want summaries that never leave the Mac, install [Ollama](https://ollama.com) and pull a model:
-
-```bash
-brew install ollama && brew services start ollama
-ollama pull qwen3:4b-instruct-2507-q4_K_M      # default, about 2.5 GB
-```
-
-The toggle then appears at the bottom right of the window, and Settings gets a "Local model" field. Bigger models write better summaries but need much more disk and memory. For example, `qwen3:30b-a3b-instruct-2507-q4_K_M` is about 18 GB and needs 32 GB of RAM or more. Claude is still more accurate than either.
 
 ## Build and install
 
