@@ -40,7 +40,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDia
                                QTextBrowser, QToolButton, QVBoxLayout, QWidget)
 
 APP_NAME = "Meeting Scribe"
-VERSION = "1.4.0"
+VERSION = "1.4.1"
 SR = 16000
 
 _HERE = Path(sys.argv[0]).resolve().parent
@@ -78,7 +78,7 @@ DEFAULTS = {
     "inperson_mic_uid": "auto",
     "mode": "online",
     "engine": "claude",
-    "ollama_model": "qwen3:30b-a3b-instruct-2507-q4_K_M",
+    "ollama_model": "qwen3:4b-instruct-2507-q4_K_M",
 }
 LOGIN_PLIST = Path.home() / "Library" / "LaunchAgents" / "com.krishoffman.meetingscribe.plist"
 IN_BUNDLE = _HERE.name == "Resources"
@@ -716,6 +716,10 @@ def _ollama(path: str, body: dict | None = None, timeout: float = 5) -> dict:
         return json.loads(r.read())
 
 
+def ollama_installed() -> bool:
+    return shutil.which("ollama") is not None
+
+
 def ollama_up() -> bool:
     try:
         _ollama("/api/version", timeout=1.5)
@@ -1290,7 +1294,8 @@ class SettingsDialog(QDialog):
         self.ollama_model.setCurrentText(cfg.get("ollama_model") or DEFAULTS["ollama_model"])
         self.ollama_model.setToolTip("Used when “Summarize with” (bottom right of the window) is set to Local.\n"
                                      "The list shows models already downloaded with Ollama.")
-        form.addRow("Local model (Ollama)", self.ollama_model)
+        if ollama_installed():
+            form.addRow("Local model (Ollama)", self.ollama_model)
 
         self.vocab = QLineEdit(cfg["vocabulary"])
         self.vocab.setPlaceholderText("Names, acronyms, part numbers: helps the transcriber spell them")
@@ -1758,7 +1763,8 @@ class MainWindow(QMainWindow):
 
         self.status_lbl = QLabel()
         self.statusBar().addWidget(self.status_lbl, 1)
-        self.statusBar().addPermanentWidget(QLabel("Summarize with"))
+        engine_lbl = QLabel("Summarize with")
+        self.statusBar().addPermanentWidget(engine_lbl)
         self.engine_box = QComboBox()
         self.engine_box.addItem("Claude", "claude")
         self.engine_box.addItem("Local", "ollama")
@@ -1768,11 +1774,14 @@ class MainWindow(QMainWindow):
                                    "catch-ups and speaker-name suggestions.")
         self.engine_box.currentIndexChanged.connect(self._engine_changed)
         self.statusBar().addPermanentWidget(self.engine_box)
+        local_ok = ollama_installed()   # without Ollama there is nothing to choose: Claude only, no toggle
+        engine_lbl.setVisible(local_ok)
+        self.engine_box.setVisible(local_ok)
         self._sync_engine()
         self.setCentralWidget(root)
 
     def _sync_engine(self):
-        LLM.update(engine=self.cfg.get("engine", "claude"), ollama_model=self.cfg.get("ollama_model")
+        LLM.update(engine=self.cfg.get("engine", "claude") if ollama_installed() else "claude", ollama_model=self.cfg.get("ollama_model")
                    or DEFAULTS["ollama_model"])
         self.engine_box.blockSignals(True)
         self.engine_box.setItemText(1, f"Local · {short_model(LLM['ollama_model'])}")
