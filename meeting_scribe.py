@@ -40,7 +40,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDia
                                QTextBrowser, QToolButton, QVBoxLayout, QWidget)
 
 APP_NAME = "Meeting Scribe"
-VERSION = "1.6.0"
+VERSION = "1.7.0"
 SR = 16000
 
 _HERE = Path(sys.argv[0]).resolve().parent
@@ -716,7 +716,8 @@ SEG_URL = ("https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-segm
            "sherpa-onnx-pyannote-segmentation-3-0.tar.bz2")
 EMB_MODEL = "wespeaker_en_voxceleb_resnet34_LM.onnx"
 EMB_URL = "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/" + EMB_MODEL
-DIAR_THRESHOLD = 0.5   # errs toward splitting: two rows given one name merge; a merged voice needs a regroup
+DIAR_THRESHOLD = 0.5        # automatic: errs toward splitting; two rows given one name merge
+DIAR_FINE_THRESHOLD = 0.4   # with a head count: over-split first, then merge down (merge_clusters)
 
 
 def sherpa_installed() -> bool:
@@ -742,39 +743,107 @@ def _diarize_cli(f32_path: str, people: int) -> None:
     import sherpa_onnx as so
     x = np.fromfile(f32_path, dtype=np.float32)
     threads = max(4, min(8, (os.cpu_count() or 8) - 2))
-    cfg = so.OfflineSpeakerDiarizationConfig(
-        segmentation=so.OfflineSpeakerSegmentationModelConfig(
-            pyannote=so.OfflineSpeakerSegmentationPyannoteModelConfig(model=str(MODELS / SEG_MODEL)),
-            num_threads=threads),
-        embedding=so.SpeakerEmbeddingExtractorConfig(model=str(MODELS / EMB_MODEL), num_threads=threads),
-        clustering=so.FastClusteringConfig(num_clusters=people if people > 0 else -1, threshold=DIAR_THRESHOLD),
-        min_duration_on=0.3, min_duration_off=0.5)
-    if not cfg.validate():
-        raise SystemExit("invalid speaker-separation configuration")
-    result = so.OfflineSpeakerDiarization(cfg).process(x).sort_by_start_time()
-    print(json.dumps([[round(t.start, 2), round(t.end, 2), int(t.speaker)] for t in result]))
+
+    def run(threshold: float) -> list:
+        cfg = so.OfflineSpeakerDiarizationConfig(
+            segmentation=so.OfflineSpeakerSegmentationModelConfig(
+                pyannote=so.OfflineSpeakerSegmentationPyannoteModelConfig(model=str(MODELS / SEG_MODEL)),
+                num_threads=threads),
+            embedding=so.SpeakerEmbeddingExtractorConfig(model=str(MODELS / EMB_MODEL), num_threads=threads),
+            clustering=so.FastClusteringConfig(num_clusters=-1, threshold=threshold),
+            min_duration_on=0.3, min_duration_off=0.5)
+        if not cfg.validate():
+            raise SystemExit("invalid speaker-separation configuration")
+        return [[round(t.start, 2), round(t.end, 2), int(t.speaker)]
+                for t in so.OfflineSpeakerDiarization(cfg).process(x).sort_by_start_time()]
+
+    if people <= 0:
+        turns = run(DIAR_THRESHOLD)
+    else:
+        # sherpa's own fixed-count clustering lumps most of a room into one group, so over-split and merge down
+        turns = run(DIAR_FINE_THRESHOLD)
+        if len({k for _, _, k in turns}) > people:
+            turns = merge_clusters(turns, x, so, threads, people)
+    print(json.dumps(turns))
 
 
-def tidy_turns(turns: list, fixed: bool) -> list[tuple[float, float, str]]:
-    """Fold tiny clusters (fragments of a real speaker) into the nearest kept speaker, then name
-    clusters Person 1, 2, … in order of first appearance."""
-    if not turns:
-        return []
+def merge_clusters(turns: list, x: np.ndarray, so, threads: int, n: int) -> list:
+    """Merge voice clusters down to n. Each cluster's voice print is averaged over its speech, the meeting-wide
+    average is subtracted (in a room every voice print shares the room's sound), and the pair whose merge adds
+    the least spread is joined first (Ward's rule), so small fragments join their nearest voice before two real
+    voices are lumped together. Nothing is dropped."""
+    ext = so.SpeakerEmbeddingExtractor(so.SpeakerEmbeddingExtractorConfig(model=str(MODELS / EMB_MODEL),
+                                                                         num_threads=threads))
+
+    def unit(v: np.ndarray) -> np.ndarray:
+        return v / (np.linalg.norm(v) or 1.0)
+
+    def emb(a: float, b: float) -> np.ndarray:
+        st = ext.create_stream()
+        st.accept_waveform(SR, x[int(a * SR):int(b * SR)])
+        st.input_finished()
+        return unit(np.array(ext.compute(st)))
+
     talk: dict[int, float] = defaultdict(float)
     for a, b, k in turns:
         talk[k] += b - a
-    total = sum(talk.values())
-    keep = {k for k, v in talk.items() if fixed or v >= max(8.0, 0.02 * total)} or {max(talk, key=talk.get)}
-    kept = [t for t in turns if t[2] in keep]
-    out = []
-    for a, b, k in turns:
-        if k not in keep:
-            k = min(kept, key=lambda t: max(0.0, t[0] - b, a - t[1]))[2]
-        out.append((a, b, k))
-    order: dict[int, str] = {}
-    for _, _, k in out:
-        order.setdefault(k, f"Person {len(order) + 1}")
-    return [(a, b, order[k]) for a, b, k in out]
+    prints = {}
+    for k in talk:
+        parts = [(emb(c0, min(b, c0 + 6.0)), min(b, c0 + 6.0) - c0)
+                 for a, b, kk in turns if kk == k for c0 in np.arange(a, b, 6.0) if min(b, c0 + 6.0) - c0 >= 0.5]
+        if not parts:
+            a, b, _ = max((t for t in turns if t[2] == k), key=lambda t: t[1] - t[0])
+            parts = [(emb(a, max(b, a + 0.5)), 1.0)]
+        prints[k] = unit(sum(v * d for v, d in parts))
+    mean = sum(prints[k] * talk[k] for k in prints) / sum(talk.values())
+    cen = {k: unit(v - mean) for k, v in prints.items()}
+    owner = {k: k for k in cen}
+    while len(cen) > n:
+        ks = list(cen)
+        i, j = min(((i, j) for m, i in enumerate(ks) for j in ks[m + 1:]),
+                   key=lambda p: talk[p[0]] * talk[p[1]] / (talk[p[0]] + talk[p[1]]) * (1 - cen[p[0]] @ cen[p[1]]))
+        cen[i] = unit(cen[i] * talk[i] + cen[j] * talk[j])
+        talk[i] += talk.pop(j)
+        cen.pop(j)
+        owner = {k: (i if o == j else o) for k, o in owner.items()}
+    return [[a, b, owner[k]] for a, b, k in turns]
+
+
+def number_people(segments: list[dict], turns: list) -> list:
+    """Name the clusters that got transcript lines Person 1, 2, … by talk time, most first. Every voice is kept,
+    however little it says."""
+    talk: dict = defaultdict(float)
+    for sg in segments:
+        if "person" in sg:
+            talk[sg["person"]] += sg["end"] - sg["start"]
+    name = {k: f"Person {i}" for i, k in enumerate(sorted(talk, key=lambda k: -talk[k]), start=1)}
+    for sg in segments:
+        if "person" in sg:
+            sg["person"] = name[sg["person"]]
+    return [[a, b, name[k]] for a, b, k in turns if k in name]
+
+
+def voice_samples(segments: list[dict], turns: list, person: str, k: int = 3) -> list[dict]:
+    """Up to k lines that are clearly this one voice (well inside one of the person's own turns, not at a
+    hand-over), spread through the meeting."""
+    mine = [(a, b) for a, b, p in turns if p == person]
+
+    def key(sg):
+        d = max(sg["end"] - sg["start"], 1e-3)
+        pure = margin = 0.0
+        for a, b in mine:
+            ov = min(b, sg["end"]) - max(a, sg["start"])
+            if ov / d > pure:
+                pure, margin = ov / d, max(0.0, min(sg["start"] - a, b - sg["end"]))
+        return pure >= 0.9, d >= 1.5, min(margin, 3.0) + min(d, 6.0) / 2
+
+    ranked = sorted((sg for sg in segments if sg.get("person") == person), key=key, reverse=True)
+    out: list[dict] = []
+    for gap in (60.0, 0.0):
+        for sg in ranked:
+            if len(out) < k and sg not in out and all(abs(sg["start"] - o["start"]) >= gap for o in out):
+                out.append(sg)
+    return out
 
 
 def assign_people(segments: list[dict], turns: list) -> None:
@@ -837,9 +906,9 @@ def identify_speakers(progress, session: Path, segments: list[dict], people: int
         tmp.unlink(missing_ok=True)
     if r.returncode != 0 or not r.stdout.strip():
         raise RuntimeError((r.stderr or "speaker separation failed").strip()[-400:])
-    turns = tidy_turns(json.loads(r.stdout.strip().splitlines()[-1]), fixed=people > 0)
+    turns = [tuple(t) for t in json.loads(r.stdout.strip().splitlines()[-1])]
     assign_people(segments, turns)
-    return turns
+    return number_people(segments, turns)
 
 
 def people_in(segments: list[dict]) -> list[str]:
@@ -878,7 +947,7 @@ def finalize_session(progress, session: Path, meta: dict, segments: list[dict], 
     in_person = meta.get("mode") == "in_person"
     if any(sg["speaker"] != "You" for sg in segments):
         try:
-            identify_speakers(progress, session, segments, 0, in_person)
+            data["turns"] = identify_speakers(progress, session, segments, 0, in_person)
         except Exception as e:  # noqa: BLE001
             result["speaker_error"] = str(e)
     lines = write_transcript(session, data, you)
@@ -1230,6 +1299,8 @@ class SpeakersDialog(QDialog):
         self.player: subprocess.Popen | None = None
         self.edits: dict[str, QLineEdit] = {}
         self.suggested: dict[str, str] = {}
+        self.samples: dict[str, dict] = {}
+        self.last_played: str | None = None
         self.setWindowTitle("Speakers")
 
         v = QVBoxLayout(self)
@@ -1295,6 +1366,8 @@ class SpeakersDialog(QDialog):
             if w:
                 w.deleteLater()
         self.edits = {}
+        self.samples = {}
+        self.last_played = None
         people = people_in(self.data["segments"])
         if not people:
             self.status.setText("No other voices were found in this meeting.")
@@ -1306,19 +1379,18 @@ class SpeakersDialog(QDialog):
         for r, person in enumerate(people, start=1):
             segs = [sg for sg in self.data["segments"] if sg.get("person") == person]
             talk = sum(sg["end"] - sg["start"] for sg in segs)
-            longest = max(segs, key=lambda sg: sg["end"] - sg["start"])
             self.grid.addWidget(QLabel(f'<b style="color:{person_color(person)}">{person}</b>'), r, 0)
             self.grid.addWidget(QLabel(f"{int(talk // 60)}m {int(talk % 60):02d}s"), r, 1)
             play = QToolButton()
             play.setIcon(line_icon("play"))
-            play.setToolTip("Play a few seconds of this voice")
-            play.clicked.connect(lambda _=False, sg=longest: self.play(sg))
+            play.clicked.connect(lambda _=False, p=person: self.play_next(p))
             self.grid.addWidget(play, r, 2)
-            quote = longest["text"]
-            q = QLabel("“" + (quote[:80] + "…" if len(quote) > 80 else quote) + "”")
-            q.setToolTip(quote)
+            q = QLabel()
             q.setWordWrap(True)
             self.grid.addWidget(q, r, 3)
+            self.samples[person] = {"clips": voice_samples(segs, self.data.get("turns") or [], person) or segs[:1],
+                                    "i": 0, "label": q, "button": play}
+            self._show_sample(person)
             e = QLineEdit(names.get(person, ""))
             e.setPlaceholderText("Name")
             e.setMinimumWidth(170)
@@ -1326,8 +1398,9 @@ class SpeakersDialog(QDialog):
             self.edits[person] = e
         self.grid.setColumnStretch(3, 1)
         other = "" if self.in_person else "other "
-        self.status.setText(f"{len(people)} {other}voice{'s' if len(people) != 1 else ''} found. If one row mixes two "
-                            "people, set the number of people and regroup.")
+        self.status.setText(f"{len(people)} {other}voice{'s' if len(people) != 1 else ''} found. Small groups are often "
+                            "someone from a bigger row: give them the same name. If one row mixes two people, set the "
+                            "number of people and regroup.")
 
     def regroup(self):
         people = int(self.count.currentData() or 0)
@@ -1335,13 +1408,14 @@ class SpeakersDialog(QDialog):
         self.set_busy(True, f"Grouping voices… about {mins * 30} s on this Mac.")
         self.accept_btn.hide()
         job = Job(identify_speakers, self.session, self.data["segments"], people, self.in_person)
-        job.done.connect(lambda _t, n=people: self._regrouped(n))
+        job.done.connect(lambda turns, n=people: self._regrouped(n, turns))
         job.failed.connect(lambda e: (self.set_busy(False), self.status.setText(f"Couldn't group voices: {e}")))
         self.win._keep(job)
         job.start()
 
-    def _regrouped(self, people: int):
+    def _regrouped(self, people: int, turns: list):
         self.data["people"] = people
+        self.data["turns"] = turns
         self.data["speakers"] = {}
         self.changed = True
         self.set_busy(False)
@@ -1378,6 +1452,22 @@ class SpeakersDialog(QDialog):
             e = self.edits.get(person)
             if e and not e.text().strip():
                 e.setText(name)
+
+    def _show_sample(self, person: str):
+        s = self.samples[person]
+        quote = s["clips"][s["i"]]["text"]
+        s["label"].setText("“" + (quote[:80] + "…" if len(quote) > 80 else quote) + "”")
+        s["label"].setToolTip(quote)
+        n = len(s["clips"])
+        s["button"].setToolTip(f"Play this clip ({s['i'] + 1} of {n})" + ("; click again for another" if n > 1 else ""))
+
+    def play_next(self, person: str):
+        s = self.samples[person]
+        if self.last_played == person:
+            s["i"] = (s["i"] + 1) % len(s["clips"])
+        self.last_played = person
+        self._show_sample(person)
+        self.play(s["clips"][s["i"]])
 
     def play(self, sg: dict):
         self.stop_audio()
