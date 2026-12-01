@@ -29,7 +29,7 @@ from datetime import datetime
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import QObject, QPointF, QRectF, QSize, Qt, QThread, QTimer, QUrl, Signal
+from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, QSize, Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import (QAction, QColor, QDesktopServices, QFont, QGuiApplication, QIcon,
                            QKeySequence, QPainter, QPainterPath, QPalette, QPen, QPixmap,
                            QTextCursor)
@@ -40,7 +40,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDia
                                QTextBrowser, QToolButton, QVBoxLayout, QWidget)
 
 APP_NAME = "Meeting Scribe"
-VERSION = "1.5.0"
+VERSION = "1.6.0"
 SR = 16000
 
 _HERE = Path(sys.argv[0]).resolve().parent
@@ -54,6 +54,7 @@ WHISPER_URL = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/" + WHI
 VAD_MODEL = "ggml-silero-v5.1.2.bin"
 VAD_URL = "https://huggingface.co/ggml-org/whisper-vad/resolve/main/" + VAD_MODEL
 
+AUDIO_EXTS = (".m4a", ".mp3", ".wav", ".aif", ".aiff", ".caf", ".flac", ".ogg", ".opus", ".webm", ".mp4", ".mov", ".qta")
 EXTRA_PATH = [str(Path.home() / ".local" / "bin"), "/opt/homebrew/bin", "/usr/local/bin"]
 os.environ["PATH"] = os.pathsep.join(EXTRA_PATH + [os.environ.get("PATH", "/usr/bin:/bin")])
 
@@ -1485,6 +1486,8 @@ class MainWindow(QMainWindow):
         self.setWindowIcon(app_icon)
         self.resize(760, 640)
         self._build_ui()
+        self.setAcceptDrops(True)
+        QApplication.instance().installEventFilter(self)   # file drops land on child widgets too
         self._build_menus()
         self._build_tray()
         self._start_hotkeys()
@@ -1565,7 +1568,7 @@ class MainWindow(QMainWindow):
         self.import_btn.setMinimumHeight(30)
         self.import_btn.setToolTip("Transcribe an audio or video file you already have, instead of "
                                    "recording now.\nThe title above is used to name it; the meeting date "
-                                   "comes from the file itself.")
+                                   "comes from the file itself.\nYou can also drop the file on the window.")
         self.import_btn.clicked.connect(self.import_audio)
         trow.addWidget(self.import_btn)
         v.addLayout(trow)
@@ -2229,12 +2232,13 @@ class MainWindow(QMainWindow):
             return
         f, _ = QFileDialog.getOpenFileName(
             self, "Transcribe an audio file", str(Path.home() / "Downloads"),
-            "Audio or video (*.m4a *.mp3 *.wav *.aif *.aiff *.caf *.flac *.ogg *.opus *.webm *.mp4 *.mov *.qta);;All files (*)")
-        if not f:
+            "Audio or video (" + " ".join("*" + e for e in AUDIO_EXTS) + ");;All files (*)")
+        if f:
+            self.transcribe_file(Path(f))
+
+    def transcribe_file(self, src: Path):
+        if self.state != self.IDLE or not self._models_ready():
             return
-        if not self._models_ready():
-            return
-        src = Path(f)
         stamp = datetime.fromtimestamp(src.stat().st_mtime)
         title = self.title_edit.text().strip() or src.stem
         root = Path(self.cfg["save_dir"]).expanduser()
@@ -2473,6 +2477,44 @@ class MainWindow(QMainWindow):
         d = QFileDialog.getExistingDirectory(self, "Open a past meeting", str(Path(self.cfg["save_dir"]).expanduser()))
         if d:
             self.load_meeting(Path(d))
+
+    # ---- drag and drop: a past meeting (its folder or any file in it) opens it; an audio/video file is transcribed
+    def _drop_target(self, mime) -> tuple[str, Path] | None:
+        if not mime.hasUrls():
+            return None
+        for u in mime.urls():
+            if not u.isLocalFile():
+                continue
+            p = Path(u.toLocalFile())
+            for d in (p, p.parent):
+                if d.is_dir() and (d / "transcript.json").exists():
+                    return "open", d
+            if p.is_file() and p.suffix.lower() in AUDIO_EXTS:
+                return "transcribe", p
+        return None
+
+    def eventFilter(self, obj, ev):
+        t = ev.type()
+        if t in (QEvent.DragEnter, QEvent.DragMove, QEvent.Drop) and isinstance(obj, QWidget) and obj.window() is self:
+            target = self._drop_target(ev.mimeData())
+            if target:
+                if self.state != self.IDLE:
+                    ev.ignore()
+                    if t == QEvent.DragEnter:
+                        self.set_status("Finish the current meeting before opening another")
+                    return True
+                ev.setDropAction(Qt.CopyAction)
+                ev.accept()
+                if t == QEvent.DragEnter:
+                    kind, p = target
+                    self.set_status(f"Drop to open “{p.name}”" if kind == "open" else f"Drop to transcribe {p.name}")
+                elif t == QEvent.Drop:
+                    kind, p = target
+                    self.raise_()
+                    self.activateWindow()
+                    QTimer.singleShot(0, lambda: self.load_meeting(p) if kind == "open" else self.transcribe_file(p))
+                return True
+        return super().eventFilter(obj, ev)
 
     def load_meeting(self, session: Path):
         try:

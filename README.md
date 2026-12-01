@@ -13,6 +13,7 @@ It runs entirely on your Mac. No bot joins the call, and it does not use Zoom's 
 - **Summary:** `claude -p` (Claude Code, on your subscription) writes `summary.md` and `summary.docx`. A `.docx` you have opened or edited is never overwritten.
 - **Email threads:** paste a thread into the Email thread tab, or choose "Summarize Copied Email" from the menu-bar icon. The summary covers the bottom line, what is waiting on you, decisions, action items, open questions, a timeline and key details. It can also answer a question you ask about the thread.
 - **Always available:** runs in the menu bar and can open at login. "Transcribe Audio File…" handles recordings made elsewhere, such as on a phone.
+- **Drag and drop:** drop an audio or video file on the window to transcribe it. Drop a past meeting's folder, or any file in it, to open that meeting.
 
 ### Global hotkeys
 
