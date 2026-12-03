@@ -41,7 +41,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDia
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
 
 APP_NAME = "Meeting Scribe"
-VERSION = "1.10.2"
+VERSION = "1.11.0"
 SR = 16000
 
 _HERE = Path(sys.argv[0]).resolve().parent
@@ -1672,12 +1672,16 @@ class DeskDialog(QDialog):
         self.dismiss = QPushButton("Dismiss")
         self.dismiss.setToolTip("Take the ticked meetings off the to-do list without transcribing them")
         self.dismiss.clicked.connect(self.dismiss_ticked)
+        self.delete = QPushButton("Delete…")
+        self.delete.setToolTip("Delete the ticked meetings' audio from the desk recorder's SD card")
+        self.delete.clicked.connect(self.delete_ticked)
         page = QPushButton("Open Recorder Page")
         page.clicked.connect(mw.open_desk_page)
         close = QPushButton("Close")
         close.clicked.connect(self.close)
         row.addWidget(self.go)
         row.addWidget(self.dismiss)
+        row.addWidget(self.delete)
         row.addStretch(1)
         row.addWidget(page)
         row.addWidget(close)
@@ -1769,6 +1773,7 @@ class DeskDialog(QDialog):
         self.go.setEnabled(n > 0)
         self.go.setText(f"Transcribe {n}" if n > 1 else "Transcribe")
         self.dismiss.setEnabled(n > 0)
+        self.delete.setEnabled(n > 0 and not self.mw.desk_downloading)
 
     def transcribe(self):
         groups = self._ticked_groups()
@@ -1777,6 +1782,33 @@ class DeskDialog(QDialog):
                 self.ticks.pop(g[0]["name"], None)
             self.mw.desk_enqueue(groups)
             self.refresh()
+
+    def delete_ticked(self):
+        groups = self._ticked_groups()
+        if not groups:
+            return
+        done = desk_done()
+        names = [p["name"] for g in groups for p in g]
+        n = len(groups)
+        what = f"{n} meeting{'s' if n != 1 else ''} ({fmt_clock(sum(p['secs'] for g in groups for p in g))})"
+        untranscribed = sum(g[0]["name"] not in done for g in groups)
+        warn = (f"\n\n{untranscribed} of them {'has' if untranscribed == 1 else 'have'} not been transcribed."
+                if untranscribed else "")
+        if QMessageBox.question(self, APP_NAME, f"Delete {what} from the desk recorder?{warn}\n\n"
+                                "Transcripts already in Meeting Notes are kept. This can't be undone.",
+                                QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel) != QMessageBox.Yes:
+            return
+        self.delete.setEnabled(False)
+        self.status.setText(f"Deleting {what}…")
+
+        def finished(failed: list[str]):
+            for g in groups:
+                self.ticks.pop(g[0]["name"], None)
+            if failed:
+                self.status.setText(f"Couldn't delete {len(failed)} part{'s' if len(failed) != 1 else ''}: "
+                                    + "; ".join(failed[:3]))
+            self.refresh()
+        self.mw.desk_delete(names, finished)
 
     def dismiss_ticked(self):
         for g in self._ticked_groups():
@@ -3032,6 +3064,35 @@ class MainWindow(QMainWindow):
             except ValueError:
                 cb(None, "The desk recorder sent a bad list.")
         reply.finished.connect(done)
+
+    def desk_delete(self, names: list[str], cb):
+        """POST the board's /delete for each file, one at a time (it serves one request at a time);
+        cb(failures) at the end. Also drops cached downloads of those files."""
+        url = self._desk_target()
+        if not url:
+            cb([f"{n}: desk recorder not found" for n in names])
+            return
+        todo, failed = list(names), []
+
+        def step():
+            if not todo:
+                cb(failed)
+                return
+            name = todo.pop(0)
+            (DESK_CACHE / name).unlink(missing_ok=True)
+            req = QNetworkRequest(QUrl(f"{url}/delete?name={name}"))
+            req.setTransferTimeout(15000)
+            req.setHeader(QNetworkRequest.ContentTypeHeader, "text/plain")
+            reply = self.desk_net.post(req, b"")
+
+            def done():
+                reply.deleteLater()
+                if reply.error() != QNetworkReply.NetworkError.NoError:
+                    body = bytes(reply.readAll().data()).decode(errors="replace").strip()
+                    failed.append(f"{name}: {body or reply.errorString()}")
+                step()
+            reply.finished.connect(done)
+        step()
 
     def _desk_labels(self):
         n = self.desk_waiting
