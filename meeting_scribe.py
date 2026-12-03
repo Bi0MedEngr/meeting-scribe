@@ -38,9 +38,10 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDia
                                QMainWindow, QMenu, QMenuBar, QMessageBox, QPlainTextEdit, QProgressDialog,
                                QPushButton, QScrollArea, QSizePolicy, QSpinBox, QSplitter, QSystemTrayIcon, QTabWidget,
                                QTextBrowser, QToolButton, QVBoxLayout, QWidget)
+from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
 
 APP_NAME = "Meeting Scribe"
-VERSION = "1.7.0"
+VERSION = "1.8.0"
 SR = 16000
 
 _HERE = Path(sys.argv[0]).resolve().parent
@@ -78,6 +79,8 @@ DEFAULTS = {
     "open_at_login": True,
     "inperson_mic_uid": "auto",
     "mode": "online",
+    "desk_recorder_url": "http://claude-ring.local:8080",   # the round ring-meter board's mic recorder
+    "desk_notify": True,
 }
 LOGIN_PLIST = Path.home() / "Library" / "LaunchAgents" / "com.krishoffman.meetingscribe.plist"
 IN_BUNDLE = _HERE.name == "Resources"
@@ -1255,6 +1258,13 @@ class SettingsDialog(QDialog):
         self.vocab.setPlaceholderText("Names, acronyms, part numbers: helps the transcriber spell them")
         form.addRow("Vocabulary", self.vocab)
 
+        self.desk_url = QLineEdit(cfg.get("desk_recorder_url", ""))
+        self.desk_url.setPlaceholderText("http://claude-ring.local:8080  (leave empty to turn off)")
+        form.addRow("Desk recorder", self.desk_url)
+        self.desk_notify = QCheckBox("Notify me when the desk recorder hears a conversation")
+        self.desk_notify.setChecked(bool(cfg.get("desk_notify", True)))
+        form.addRow("", self.desk_notify)
+
         btns = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
         btns.accepted.connect(self.accept)
         btns.rejected.connect(self.reject)
@@ -1279,7 +1289,8 @@ class SettingsDialog(QDialog):
                  summary_model=self.sum_model.currentData() or "", catchup_model=self.cu_model.currentData() or "",
                  catchup_minutes=self.cu_min.value(), vocabulary=self.vocab.text().strip(),
                  start_muted=self.start_muted.isChecked(), open_at_login=self.login.isChecked(),
-                 inperson_mic_uid=self.inperson_mic.currentData())
+                 inperson_mic_uid=self.inperson_mic.currentData(),
+                 desk_recorder_url=self.desk_url.text().strip(), desk_notify=self.desk_notify.isChecked())
         return c
 
 
@@ -1580,6 +1591,7 @@ class MainWindow(QMainWindow):
         QApplication.instance().installEventFilter(self)   # file drops land on child widgets too
         self._build_menus()
         self._build_tray()
+        self._desk_init()
         self._start_hotkeys()
         self._sync_login_item()
         self.apply_on_top(self.cfg["always_on_top"])
@@ -1855,6 +1867,8 @@ class MainWindow(QMainWindow):
         self.tray_flag = menu.addAction("Flag This Moment", self.flag)
         self.tray_catch = menu.addAction("Catch Me Up", self.catch_up)
         menu.addSeparator()
+        self.tray_desk = menu.addAction("Desk Recorder: checking…", self.open_desk_recordings)
+        menu.addSeparator()
         menu.addAction("Show Window", self.show_window)
         menu.addAction("Open Meetings Folder", self.open_root)
         menu.addSeparator()
@@ -2043,7 +2057,7 @@ class MainWindow(QMainWindow):
         self.set_status(self._tstatus)
         if not self.isVisible():
             what = "in-person meeting" if in_person else "meeting"
-            self.tray.showMessage(APP_NAME, f"Recording {what}", QSystemTrayIcon.NoIcon, 2500)
+            self._notify(APP_NAME, f"Recording {what}", QSystemTrayIcon.NoIcon, 2500)
 
     def _levels(self, mic: float, sysdb: float):
         self.you_bar.set_db(mic)
@@ -2127,7 +2141,7 @@ class MainWindow(QMainWindow):
         t = self.elapsed()
         self.marks.append({"t": round(t, 1), "kind": "flag"})
         self._append_mark_html(t, "flag")
-        self.tray.showMessage(APP_NAME, f"Flagged {fmt_clock(t)}", QSystemTrayIcon.NoIcon, 1500)
+        self._notify(APP_NAME, f"Flagged {fmt_clock(t)}", QSystemTrayIcon.NoIcon, 1500)
 
     def add_note(self):
         text = self.note_edit.text().strip()
@@ -2238,7 +2252,7 @@ class MainWindow(QMainWindow):
             note = f" · voices not separated: {result['speaker_error']}" if result.get("speaker_error") else ""
             self.set_status(f"Saved · {result['session']}{note}")
             if notify:
-                self.tray.showMessage(APP_NAME, "Meeting summary is ready", QSystemTrayIcon.NoIcon, 4000)
+                self._notify(APP_NAME, "Meeting summary is ready", QSystemTrayIcon.NoIcon, 4000)
         else:
             err = result.get("summary_error") or "unknown error"
             self.summary.setPlainText(f"The transcript was saved, but the summary failed:\n\n{err}\n\n"
@@ -2432,7 +2446,7 @@ class MainWindow(QMainWindow):
             self.email_out.setMarkdown(re.sub(r"^# ", "### ", r["summary"], count=1))   # small title in the pane
             self.set_status(f"Email summary saved · {r['folder']}")
             if not self.isVisible() or self.tabs.currentWidget() is not self.email_tab:
-                self.tray.showMessage(APP_NAME, f"Email summary is ready: {r['subject']}", QSystemTrayIcon.NoIcon, 4000)
+                self._notify(APP_NAME, f"Email summary is ready: {r['subject']}", QSystemTrayIcon.NoIcon, 4000)
 
         def bad(e):
             self.email_out.setPlainText(f"The summary failed:\n\n{e}\n\nPress Summarize to try again.")
@@ -2481,7 +2495,7 @@ class MainWindow(QMainWindow):
         elif action == "mute":
             self.toggle_mute()
             if self.state == self.RECORDING:
-                self.tray.showMessage(APP_NAME, "Mic muted" if self.muted else "Mic on", QSystemTrayIcon.NoIcon, 1200)
+                self._notify(APP_NAME, "Mic muted" if self.muted else "Mic on", QSystemTrayIcon.NoIcon, 1200)
         elif action == "flag":
             self.flag()
         elif action == "catchup" and self.state == self.RECORDING:
@@ -2640,6 +2654,120 @@ class MainWindow(QMainWindow):
         if visible:
             self.show()
 
+    # ---- notifications
+    def _notify(self, title: str, text: str, icon=QSystemTrayIcon.NoIcon, ms: int = 4000, kind: str = ""):
+        self.last_notice = kind
+        self.tray.showMessage(title, text, icon, ms)
+
+    def _tray_message_clicked(self):
+        if getattr(self, "last_notice", "") == "desk":
+            self.open_desk_recordings()
+
+    # ---- desk recorder: the round ring-meter board records conversations at the desk to its SD card
+    # (port 8080). Poll its /status and announce each new session.
+    def _desk_init(self):
+        self.desk_net = QNetworkAccessManager(self)
+        self.desk_seen = ""          # session name already announced
+        self.desk_busy = False
+        self.desk_fails = 0
+        self.desk_ip, self.desk_ip_for, self.desk_resolving = "", "", False
+        self.desk_kept: int | None = None   # board's count of saved sessions (resets when it reboots)
+        self.desk_secs = 0
+        self.tray.messageClicked.connect(self._tray_message_clicked)
+        self.desk_timer = QTimer(self, interval=5000, timeout=self._desk_poll)
+        self.desk_timer.start()
+        QTimer.singleShot(1500, self._desk_poll)
+
+    def _desk_url(self) -> str:
+        return (self.cfg.get("desk_recorder_url") or "").strip().rstrip("/")
+
+    def _desk_target(self) -> str:
+        """The base URL, with a .local host swapped for its IPv4 address. The Mac's resolver also
+        asks for an IPv6 address the board never answers and waits ~5 s for it, so name lookups
+        through Qt (or curl) time out; a plain IPv4 lookup comes back at once."""
+        url = self._desk_url()
+        q = QUrl(url)
+        host = q.host()
+        if not host.endswith(".local"):
+            return url
+        if host != self.desk_ip_for:
+            self.desk_ip, self.desk_ip_for = "", host
+        if not self.desk_ip:
+            if not self.desk_resolving:
+                self.desk_resolving = True
+
+                def resolve():
+                    try:
+                        self.desk_ip = socket.getaddrinfo(host, None, socket.AF_INET)[0][4][0]
+                    except OSError:
+                        pass
+                    self.desk_resolving = False
+                threading.Thread(target=resolve, daemon=True).start()
+            return ""
+        q.setHost(self.desk_ip)
+        return q.toString().rstrip("/")
+
+    def _desk_poll(self):
+        if not self._desk_url():
+            self.tray_desk.setVisible(False)
+            return
+        self.tray_desk.setVisible(True)
+        url = self._desk_target()
+        if self.desk_busy or not url:
+            return
+        req = QNetworkRequest(QUrl(url + "/status"))
+        req.setTransferTimeout(4000)
+        self.desk_busy = True
+        reply = self.desk_net.get(req)
+        reply.finished.connect(lambda r=reply: self._desk_reply(r))
+
+    def _desk_reply(self, reply):
+        self.desk_busy = False
+        reply.deleteLater()
+        try:
+            if reply.error() != QNetworkReply.NetworkError.NoError:
+                raise OSError(reply.errorString())
+            st = json.loads(bytes(reply.readAll().data()).decode())
+        except Exception:
+            self.desk_fails += 1
+            if self.desk_fails >= 3:
+                self.tray_desk.setText("Desk Recorder: not reachable")
+                self.desk_ip = ""   # look the name up again (the board may have a new address)
+            return
+        self.desk_fails = 0
+        if st.get("card") != "ok":
+            self.tray_desk.setText(f"Desk Recorder: SD card {st.get('card')}")
+        elif st.get("recording"):
+            self.tray_desk.setText(f"Desk Recorder: recording {fmt_clock(st.get('current_s', 0))}")
+        elif st.get("armed"):
+            fs = " (fail-safe)" if str(st.get("mode", "")).startswith("fail-safe") else ""
+            self.tray_desk.setText(f"Desk Recorder: listening{fs}")
+        else:
+            self.tray_desk.setText("Desk Recorder: off hours" if st.get("enabled") else "Desk Recorder: off")
+        cur = st.get("current") or ""
+        if st.get("recording"):
+            self.desk_secs = int(st.get("current_s", 0))
+        kept = st.get("kept")
+        if isinstance(kept, int):
+            if (self.desk_kept is not None and kept > self.desk_kept and self.desk_seen
+                    and self.cfg.get("desk_notify", True) and self.state == self.IDLE):
+                self._notify("Desk conversation saved",
+                             f"{fmt_clock(self.desk_secs)} on the desk recorder. Click to open the recordings.",
+                             ms=8000, kind="desk")
+            self.desk_kept = kept
+        if st.get("recording") and cur and cur != self.desk_seen:
+            self.desk_seen = cur
+            # not while Meeting Scribe itself is recording: that conversation is already captured
+            if self.cfg.get("desk_notify", True) and self.state == self.IDLE:
+                self._notify("Desk conversation detected",
+                             "The desk recorder is recording. Click to open the recordings.",
+                             ms=8000, kind="desk")
+
+    def open_desk_recordings(self):
+        url = self._desk_target() or self._desk_url()
+        if url:
+            QDesktopServices.openUrl(QUrl(url + "/"))
+
     def open_settings(self):
         dlg = SettingsDialog(self.cfg, self)
         if dlg.exec() == QDialog.Accepted:
@@ -2683,7 +2811,7 @@ class MainWindow(QMainWindow):
         self.hide()
         if not self.hide_tip_shown:
             self.hide_tip_shown = True
-            self.tray.showMessage(APP_NAME, "Still running in the menu bar. ⌃⌥⌘R records, ⌃⌥⌘P records in person.",
+            self._notify(APP_NAME, "Still running in the menu bar. ⌃⌥⌘R records, ⌃⌥⌘P records in person.",
                                   QSystemTrayIcon.NoIcon, 4000)
 
 
