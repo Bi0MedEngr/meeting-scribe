@@ -41,7 +41,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDia
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
 
 APP_NAME = "Meeting Scribe"
-VERSION = "1.10.0"
+VERSION = "1.10.1"
 SR = 16000
 
 _HERE = Path(sys.argv[0]).resolve().parent
@@ -1689,6 +1689,7 @@ class DeskDialog(QDialog):
             self.status.setText(err)
             return
         self.groups = desk_group(parts)
+        self.mw.desk_set_waiting(parts)
         done, dismissed = desk_done(), desk_dismissed()
         pending = {g[0]["name"] for g in desk_pending(self.groups)}
         queued = {q[0]["name"] for q in self.mw.desk_queue}
@@ -1879,6 +1880,11 @@ class MainWindow(QMainWindow):
                                    "comes from the file itself.\nYou can also drop the file on the window.")
         self.import_btn.clicked.connect(self.import_audio)
         trow.addWidget(self.import_btn)
+        self.desk_btn = QPushButton(line_icon("wave"), "Desk recordings")
+        self.desk_btn.setMinimumHeight(30)
+        self.desk_btn.setToolTip("Conversations the desk recorder picked up: transcribe them here")
+        self.desk_btn.clicked.connect(lambda: self.open_desk_recordings())
+        trow.addWidget(self.desk_btn)
         v.addLayout(trow)
 
         self.tabs = QTabWidget()
@@ -2040,6 +2046,8 @@ class MainWindow(QMainWindow):
         act_past = QAction("Open Past Meeting…", self, shortcut=QKeySequence("Ctrl+O"), triggered=self.open_past)
         act_open = QAction("Open Meetings Folder", self, triggered=self.open_root)
         self.act_import = QAction("Transcribe Audio File…", self, triggered=self.import_audio)
+        act_desk = QAction("Desk Recordings…", self, shortcut=QKeySequence("Ctrl+Shift+D"),
+                           triggered=lambda: self.open_desk_recordings())
         act_email = QAction("Summarize Email Thread…", self, shortcut=QKeySequence("Ctrl+E"),
                             triggered=self.show_email_tab)
         act_email_clip = QAction("Summarize Copied Email", self, triggered=self.summarize_clipboard_email)
@@ -2054,6 +2062,8 @@ class MainWindow(QMainWindow):
         m.addAction(act_past)
         self.addAction(act_past)
         m.addAction(self.act_import)
+        m.addAction(act_desk)
+        self.addAction(act_desk)
         m.addAction(act_email)
         self.addAction(act_email)
         m.addAction(act_email_clip)
@@ -2073,7 +2083,7 @@ class MainWindow(QMainWindow):
         self.tray_flag = menu.addAction("Flag This Moment", self.flag)
         self.tray_catch = menu.addAction("Catch Me Up", self.catch_up)
         menu.addSeparator()
-        self.tray_desk = menu.addAction("Desk Recorder: checking…", self.open_desk_recordings)
+        self.tray_desk = menu.addAction("Desk Recordings…", lambda: self.open_desk_recordings())
         self.desk_dialog: DeskDialog | None = None
         menu.addSeparator()
         menu.addAction("Show Window", self.show_window)
@@ -2884,6 +2894,11 @@ class MainWindow(QMainWindow):
         self.desk_kept: int | None = None   # board's count of saved sessions (resets when it reboots)
         self.desk_queue: list[list[dict]] = []   # meetings waiting their turn to be transcribed
         self.desk_current = ""                    # meeting being downloaded / transcribed
+        self.desk_state = "checking…"
+        self.desk_waiting = 0                     # meetings waiting to be transcribed
+        self.desk_count_timer = QTimer(self, interval=60000, timeout=self._desk_count)
+        self.desk_count_timer.start()
+        QTimer.singleShot(3000, self._desk_count)
         self.desk_secs = 0
         self.tray.messageClicked.connect(self._tray_message_clicked)
         self.desk_timer = QTimer(self, interval=5000, timeout=self._desk_poll)
@@ -2943,24 +2958,27 @@ class MainWindow(QMainWindow):
         except Exception:
             self.desk_fails += 1
             if self.desk_fails >= 3:
-                self.tray_desk.setText("Desk Recorder: not reachable")
+                self.desk_state = "not reachable"
+                self._desk_labels()
                 self.desk_ip = ""   # look the name up again (the board may have a new address)
             return
         self.desk_fails = 0
         if st.get("card") != "ok":
-            self.tray_desk.setText(f"Desk Recorder: SD card {st.get('card')}")
+            self.desk_state = f"SD card {st.get('card')}"
         elif st.get("recording"):
-            self.tray_desk.setText(f"Desk Recorder: recording {fmt_clock(st.get('current_s', 0))}")
+            self.desk_state = f"recording {fmt_clock(st.get('current_s', 0))}"
         elif st.get("armed"):
-            fs = " (fail-safe)" if str(st.get("mode", "")).startswith("fail-safe") else ""
-            self.tray_desk.setText(f"Desk Recorder: listening{fs}")
+            self.desk_state = "listening" + (" (fail-safe)" if str(st.get("mode", "")).startswith("fail-safe") else "")
         else:
-            self.tray_desk.setText("Desk Recorder: off hours" if st.get("enabled") else "Desk Recorder: off")
+            self.desk_state = "off hours" if st.get("enabled") else "off"
+        self._desk_labels()
         cur = st.get("current") or ""
         if st.get("recording"):
             self.desk_secs = int(st.get("current_s", 0))
         kept = st.get("kept")
         if isinstance(kept, int):
+            if self.desk_kept is not None and kept != self.desk_kept:
+                QTimer.singleShot(500, self._desk_count)
             if (self.desk_kept is not None and kept > self.desk_kept and self.desk_seen
                     and self.cfg.get("desk_notify", True) and self.state == self.IDLE):
                 self._notify("Desk conversation saved",
@@ -2997,13 +3015,33 @@ class MainWindow(QMainWindow):
                 cb(None, "The desk recorder sent a bad list.")
         reply.finished.connect(done)
 
-    def _desk_check_pending(self):
-        """When the window opens, bring up Desk Recordings if meetings are waiting."""
-        if self.desk_dialog and self.desk_dialog.isVisible():
+    def _desk_labels(self):
+        n = self.desk_waiting
+        self.tray_desk.setText(f"Desk Recordings: {n} to transcribe · {self.desk_state}" if n
+                               else f"Desk Recordings: {self.desk_state}")
+        self.desk_btn.setText(f"Desk recordings ({n})" if n else "Desk recordings")
+
+    def desk_set_waiting(self, parts: list[dict]):
+        self.desk_waiting = len(desk_pending(desk_group(parts)))
+        self._desk_labels()
+
+    def _desk_count(self):
+        if self._desk_url():
+            self.desk_list(lambda parts, err="": parts is not None and self.desk_set_waiting(parts))
+
+    def _desk_check_pending(self, tries: int = 6):
+        """When the window opens, bring up Desk Recordings if meetings are waiting. Retries while the
+        board doesn't answer (it may be rebooting, or the name still resolving)."""
+        if (self.desk_dialog and self.desk_dialog.isVisible()) or not self.isVisible() or not self._desk_url():
             return
 
         def got(parts, err=""):
-            if parts and desk_pending(desk_group(parts)):
+            if parts is None:
+                if tries > 1:
+                    QTimer.singleShot(5000, lambda: self._desk_check_pending(tries - 1))
+                return
+            self.desk_set_waiting(parts)
+            if self.desk_waiting:
                 self.open_desk_recordings()
         self.desk_list(got)
 
