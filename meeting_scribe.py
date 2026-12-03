@@ -41,7 +41,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDia
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
 
 APP_NAME = "Meeting Scribe"
-VERSION = "1.11.0"
+VERSION = "1.11.1"
 SR = 16000
 
 _HERE = Path(sys.argv[0]).resolve().parent
@@ -1630,15 +1630,15 @@ def desk_mark(path: Path, key: str) -> None:
 
 
 def desk_pending(groups: list[list[dict]]) -> list[list[dict]]:
-    """Meetings waiting to be transcribed: finished, long enough, not done or dismissed."""
+    """Meetings waiting to be transcribed: finished, long enough (or ended by a swipe), not done or dismissed."""
     done, dismissed = desk_done(), desk_dismissed()
     return [g for g in groups if not any(p.get("live") for p in g) and g[0]["name"] not in done | dismissed
-            and sum(p["secs"] for p in g) >= DESK_MIN_QUEUE_S]
+            and (sum(p["secs"] for p in g) >= DESK_MIN_QUEUE_S or g[-1].get("swiped"))]
 
 
 class DeskDialog(QDialog):
-    """The desk recorder's sessions grouped into meetings. Meetings not yet transcribed are ticked;
-    Transcribe queues the ticked ones, which run one after another."""
+    """The desk recorder's sessions grouped into meetings. Only meetings ended by a swipe on the board
+    start ticked; Transcribe queues the ticked ones, which run one after another."""
 
     def __init__(self, mw: "MainWindow"):
         super().__init__(mw)
@@ -1660,8 +1660,8 @@ class DeskDialog(QDialog):
         self.tree.itemChanged.connect(self._ticked)
         lay.addWidget(self.tree)
         note = QLabel(f"Ticked meetings are transcribed one after another. Parts less than {DESK_GAP_S // 60} min "
-                      "apart count as one meeting, and a swipe down on the board ends a meeting. Meetings under "
-                      f"{DESK_MIN_QUEUE_S} s aren't ticked. The board keeps recordings for 4 days.")
+                      "apart count as one meeting. A swipe down on the board ends a meeting, and meetings ended "
+                      "that way are ticked for you. The board keeps recordings for 4 days.")
         note.setWordWrap(True)
         note.setStyleSheet("color: gray;")
         lay.addWidget(note)
@@ -1713,6 +1713,9 @@ class DeskDialog(QDialog):
         self.mw.desk_set_waiting(parts)
         done, dismissed = desk_done(), desk_dismissed()
         pending = {g[0]["name"] for g in desk_pending(self.groups)}
+        # a swipe says "that was a meeting": tick those (any length); the rest wait for a tick from the user
+        swiped = {g[0]["name"] for g in self.groups if g[-1].get("swiped") and not any(p.get("live") for p in g)
+                  and g[0]["name"] not in done | dismissed}
         queued = {q[0]["name"] for q in self.mw.desk_queue}
         self.filling = True
         self.tree.clear()
@@ -1739,7 +1742,7 @@ class DeskDialog(QDialog):
             it.setData(0, Qt.UserRole, key)
             if not live and key not in queued and key != self.mw.desk_current:
                 it.setFlags(it.flags() | Qt.ItemIsUserCheckable)
-                on = self.ticks.get(key, key in pending)
+                on = self.ticks.get(key, key in swiped)
                 it.setCheckState(0, Qt.Checked if on else Qt.Unchecked)
             for p in g:
                 ps = desk_start(p["name"])
