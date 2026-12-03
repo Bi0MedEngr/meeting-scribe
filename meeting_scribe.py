@@ -25,7 +25,7 @@ import tarfile
 import uuid
 import wave
 from collections import defaultdict
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import numpy as np
@@ -37,11 +37,11 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDia
                                QFileDialog, QFormLayout, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
                                QMainWindow, QMenu, QMenuBar, QMessageBox, QPlainTextEdit, QProgressDialog,
                                QPushButton, QScrollArea, QSizePolicy, QSpinBox, QSplitter, QSystemTrayIcon, QTabWidget,
-                               QTextBrowser, QToolButton, QVBoxLayout, QWidget)
+                               QTextBrowser, QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
 
 APP_NAME = "Meeting Scribe"
-VERSION = "1.8.0"
+VERSION = "1.10.0"
 SR = 16000
 
 _HERE = Path(sys.argv[0]).resolve().parent
@@ -1561,6 +1561,212 @@ class HotkeyBridge(QObject):
 
 # ---------------------------------------------------------------- main window
 
+# ---------------------------------------------------------------- desk recorder sessions
+
+DESK_GAP_S = 120          # parts closer than this are one meeting, unless the earlier part was ended by a swipe
+DESK_CACHE = SUPPORT / "desk"
+DESK_DONE = SUPPORT / "desk_transcribed.json"
+_DESK_NAME = re.compile(r"(\d{4})-(\d\d)-(\d\d)_(\d\d)(\d\d)(\d\d)")
+
+
+def desk_start(name: str) -> datetime | None:
+    m = _DESK_NAME.match(name)
+    return datetime(*map(int, m.groups())) if m else None
+
+
+def desk_group(parts: list[dict]) -> list[list[dict]]:
+    """Groups the board's session files into meetings, newest first. A part joins the previous one
+    when it starts within DESK_GAP_S of that part's end and that part wasn't ended by a swipe.
+    Files without a clock time (untimed_*) each stand alone."""
+    timed = sorted((p for p in parts if desk_start(p["name"])), key=lambda p: p["name"])
+    groups: list[list[dict]] = []
+    for p in timed:
+        if groups:
+            prev = groups[-1][-1]
+            gap = (desk_start(p["name"]) - desk_start(prev["name"])).total_seconds() - prev["secs"]
+            if not prev.get("swiped") and gap <= DESK_GAP_S:
+                groups[-1].append(p)
+                continue
+        groups.append([p])
+    groups += [[p] for p in parts if not desk_start(p["name"])]
+    return sorted(groups, key=lambda g: g[0]["name"] if desk_start(g[0]["name"]) else "", reverse=True)
+
+
+DESK_DISMISSED = SUPPORT / "desk_dismissed.json"
+DESK_MIN_QUEUE_S = 60     # shorter meetings are listed but not ticked for transcription
+
+
+def _desk_set(path: Path) -> set[str]:
+    try:
+        return set(json.loads(path.read_text()))
+    except Exception:
+        return set()
+
+
+def desk_done() -> set[str]:
+    return _desk_set(DESK_DONE)
+
+
+def desk_dismissed() -> set[str]:
+    return _desk_set(DESK_DISMISSED)
+
+
+def desk_mark(path: Path, key: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(sorted(_desk_set(path) | {key})))
+
+
+def desk_pending(groups: list[list[dict]]) -> list[list[dict]]:
+    """Meetings waiting to be transcribed: finished, long enough, not done or dismissed."""
+    done, dismissed = desk_done(), desk_dismissed()
+    return [g for g in groups if not any(p.get("live") for p in g) and g[0]["name"] not in done | dismissed
+            and sum(p["secs"] for p in g) >= DESK_MIN_QUEUE_S]
+
+
+class DeskDialog(QDialog):
+    """The desk recorder's sessions grouped into meetings. Meetings not yet transcribed are ticked;
+    Transcribe queues the ticked ones, which run one after another."""
+
+    def __init__(self, mw: "MainWindow"):
+        super().__init__(mw)
+        self.mw = mw
+        self.setWindowTitle("Desk Recordings")
+        self.resize(640, 440)
+        self.groups: list[list[dict]] = []
+        self.ticks: dict[str, bool] = {}     # the user's own tick changes survive refreshes
+        self.filling = False
+        lay = QVBoxLayout(self)
+        self.status = QLabel("Loading…")
+        self.status.setWordWrap(True)
+        lay.addWidget(self.status)
+        self.tree = QTreeWidget()
+        self.tree.setHeaderLabels(["Meeting", "Length", "Parts", "Status"])
+        self.tree.setColumnWidth(0, 260)
+        self.tree.setColumnWidth(1, 70)
+        self.tree.setColumnWidth(2, 50)
+        self.tree.itemChanged.connect(self._ticked)
+        lay.addWidget(self.tree)
+        note = QLabel(f"Ticked meetings are transcribed one after another. Parts less than {DESK_GAP_S // 60} min "
+                      "apart count as one meeting, and a swipe down on the board ends a meeting. Meetings under "
+                      f"{DESK_MIN_QUEUE_S} s aren't ticked. The board keeps recordings for 4 days.")
+        note.setWordWrap(True)
+        note.setStyleSheet("color: gray;")
+        lay.addWidget(note)
+        row = QHBoxLayout()
+        self.go = QPushButton("Transcribe")
+        self.go.setDefault(True)
+        self.go.clicked.connect(self.transcribe)
+        self.dismiss = QPushButton("Dismiss")
+        self.dismiss.setToolTip("Take the ticked meetings off the to-do list without transcribing them")
+        self.dismiss.clicked.connect(self.dismiss_ticked)
+        page = QPushButton("Open Recorder Page")
+        page.clicked.connect(mw.open_desk_page)
+        close = QPushButton("Close")
+        close.clicked.connect(self.close)
+        row.addWidget(self.go)
+        row.addWidget(self.dismiss)
+        row.addStretch(1)
+        row.addWidget(page)
+        row.addWidget(close)
+        lay.addLayout(row)
+        self.timer = QTimer(self, interval=10000, timeout=self.refresh)
+        self._sync_buttons()
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        self.refresh()
+        self.timer.start()
+
+    def hideEvent(self, e):
+        self.timer.stop()
+        super().hideEvent(e)
+
+    def refresh(self):
+        self.mw.desk_list(self.show_parts)
+
+    def show_parts(self, parts: list[dict] | None, err: str = ""):
+        if parts is None:
+            self.status.setText(err)
+            return
+        self.groups = desk_group(parts)
+        done, dismissed = desk_done(), desk_dismissed()
+        pending = {g[0]["name"] for g in desk_pending(self.groups)}
+        queued = {q[0]["name"] for q in self.mw.desk_queue}
+        self.filling = True
+        self.tree.clear()
+        for g in self.groups:
+            key = g[0]["name"]
+            start = desk_start(key)
+            live = any(p.get("live") for p in g)
+            label = start.strftime("%a %b %-d  %-I:%M %p") if start else key
+            if live:
+                state = "recording…"
+            elif key == self.mw.desk_current:
+                state = "transcribing…"
+            elif key in queued:
+                state = "queued"
+            elif key in done:
+                state = "transcribed"
+            elif key in dismissed:
+                state = "dismissed"
+            else:
+                state = ""
+            if not live and g[-1].get("swiped"):
+                state = (state + " · " if state else "") + "ended by swipe"
+            it = QTreeWidgetItem([label, fmt_clock(sum(p["secs"] for p in g)), str(len(g)), state])
+            it.setData(0, Qt.UserRole, key)
+            if not live and key not in queued and key != self.mw.desk_current:
+                it.setFlags(it.flags() | Qt.ItemIsUserCheckable)
+                on = self.ticks.get(key, key in pending)
+                it.setCheckState(0, Qt.Checked if on else Qt.Unchecked)
+            for p in g:
+                ps = desk_start(p["name"])
+                QTreeWidgetItem(it, [ps.strftime("%-I:%M:%S %p") if ps else p["name"], fmt_clock(p["secs"]), "",
+                                     "recording" if p.get("live") else ("swiped" if p.get("swiped") else "")])
+            self.tree.addTopLevelItem(it)
+        self.filling = False
+        n = len(pending)
+        if self.mw.desk_current or self.mw.desk_queue:
+            left = len(self.mw.desk_queue)
+            self.status.setText("Transcribing desk meetings" + (f" · {left} more queued" if left else "") + "…")
+        else:
+            self.status.setText(f"{n} meeting{'s' if n != 1 else ''} waiting to be transcribed." if n
+                                else "Nothing waiting: every desk meeting is transcribed or dismissed.")
+        self._sync_buttons()
+
+    def _ticked(self, it: QTreeWidgetItem, col: int):
+        if self.filling or col != 0 or it.parent():
+            return
+        self.ticks[it.data(0, Qt.UserRole)] = it.checkState(0) == Qt.Checked
+        self._sync_buttons()
+
+    def _ticked_groups(self) -> list[list[dict]]:
+        keys = {self.tree.topLevelItem(i).data(0, Qt.UserRole) for i in range(self.tree.topLevelItemCount())
+                if self.tree.topLevelItem(i).checkState(0) == Qt.Checked
+                and self.tree.topLevelItem(i).flags() & Qt.ItemIsUserCheckable}
+        return sorted((g for g in self.groups if g[0]["name"] in keys), key=lambda g: g[0]["name"])  # oldest first
+
+    def _sync_buttons(self):
+        n = len(self._ticked_groups())
+        self.go.setEnabled(n > 0)
+        self.go.setText(f"Transcribe {n}" if n > 1 else "Transcribe")
+        self.dismiss.setEnabled(n > 0)
+
+    def transcribe(self):
+        groups = self._ticked_groups()
+        if groups:
+            for g in groups:
+                self.ticks.pop(g[0]["name"], None)
+            self.mw.desk_enqueue(groups)
+            self.refresh()
+
+    def dismiss_ticked(self):
+        for g in self._ticked_groups():
+            desk_mark(DESK_DISMISSED, g[0]["name"])
+            self.ticks.pop(g[0]["name"], None)
+        self.refresh()
+
+
 class MainWindow(QMainWindow):
     IDLE, STARTING, RECORDING, FINISHING = range(4)
 
@@ -1868,6 +2074,7 @@ class MainWindow(QMainWindow):
         self.tray_catch = menu.addAction("Catch Me Up", self.catch_up)
         menu.addSeparator()
         self.tray_desk = menu.addAction("Desk Recorder: checking…", self.open_desk_recordings)
+        self.desk_dialog: DeskDialog | None = None
         menu.addSeparator()
         menu.addAction("Show Window", self.show_window)
         menu.addAction("Open Meetings Folder", self.open_root)
@@ -1918,6 +2125,8 @@ class MainWindow(QMainWindow):
             self.them_bar.set_db(-100)
             muted = " · your mic will start muted" if self.muted else ""
             self.set_status(f"Ready{muted} · saving to {self.cfg['save_dir']}")
+            if getattr(self, "desk_queue", None):
+                QTimer.singleShot(1500, self._desk_next)
 
     def set_status(self, s: str):
         self.status_lbl.setText(s)
@@ -2340,11 +2549,11 @@ class MainWindow(QMainWindow):
         if f:
             self.transcribe_file(Path(f))
 
-    def transcribe_file(self, src: Path):
+    def transcribe_file(self, src: Path, title: str | None = None) -> bool:
         if self.state != self.IDLE or not self._models_ready():
-            return
+            return False
         stamp = datetime.fromtimestamp(src.stat().st_mtime)
-        title = self.title_edit.text().strip() or src.stem
+        title = title or self.title_edit.text().strip() or src.stem
         root = Path(self.cfg["save_dir"]).expanduser()
         session = root / f"{stamp:%Y-%m-%d %H%M} {safe_name(title)}"
         n = 2
@@ -2380,6 +2589,7 @@ class MainWindow(QMainWindow):
         job.failed.connect(failed)
         self._keep(job)
         job.start()
+        return True
 
     # ---- email threads
     def show_email_tab(self):
@@ -2672,6 +2882,8 @@ class MainWindow(QMainWindow):
         self.desk_fails = 0
         self.desk_ip, self.desk_ip_for, self.desk_resolving = "", "", False
         self.desk_kept: int | None = None   # board's count of saved sessions (resets when it reboots)
+        self.desk_queue: list[list[dict]] = []   # meetings waiting their turn to be transcribed
+        self.desk_current = ""                    # meeting being downloaded / transcribed
         self.desk_secs = 0
         self.tray.messageClicked.connect(self._tray_message_clicked)
         self.desk_timer = QTimer(self, interval=5000, timeout=self._desk_poll)
@@ -2752,7 +2964,7 @@ class MainWindow(QMainWindow):
             if (self.desk_kept is not None and kept > self.desk_kept and self.desk_seen
                     and self.cfg.get("desk_notify", True) and self.state == self.IDLE):
                 self._notify("Desk conversation saved",
-                             f"{fmt_clock(self.desk_secs)} on the desk recorder. Click to open the recordings.",
+                             f"{fmt_clock(self.desk_secs)} on the desk recorder. Click to transcribe it.",
                              ms=8000, kind="desk")
             self.desk_kept = kept
         if st.get("recording") and cur and cur != self.desk_seen:
@@ -2763,7 +2975,124 @@ class MainWindow(QMainWindow):
                              "The desk recorder is recording. Click to open the recordings.",
                              ms=8000, kind="desk")
 
+    def desk_list(self, cb):
+        """GET the board's /list; cb(parts) or cb(None, error)."""
+        url = self._desk_target()
+        if not url:
+            cb(None, "Looking for the desk recorder…" if self._desk_url() else "No desk recorder set (Settings).")
+            return
+        req = QNetworkRequest(QUrl(url + "/list"))
+        req.setTransferTimeout(6000)
+        reply = self.desk_net.get(req)
+
+        def done():
+            reply.deleteLater()
+            if reply.error() != QNetworkReply.NetworkError.NoError:
+                cb(None, f"Desk recorder not reachable ({reply.errorString()}). "
+                         "The Mac must be on the same network as the board.")
+                return
+            try:
+                cb(json.loads(bytes(reply.readAll().data()).decode()))
+            except ValueError:
+                cb(None, "The desk recorder sent a bad list.")
+        reply.finished.connect(done)
+
+    def _desk_check_pending(self):
+        """When the window opens, bring up Desk Recordings if meetings are waiting."""
+        if self.desk_dialog and self.desk_dialog.isVisible():
+            return
+
+        def got(parts, err=""):
+            if parts and desk_pending(desk_group(parts)):
+                self.open_desk_recordings()
+        self.desk_list(got)
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        QTimer.singleShot(400, self._desk_check_pending)
+
+    def desk_enqueue(self, groups: list[list[dict]]):
+        have = {g[0]["name"] for g in self.desk_queue} | {self.desk_current}
+        self.desk_queue += [g for g in groups if g[0]["name"] not in have]
+        self._desk_next()
+
+    def _desk_next(self):
+        """Start the next queued desk meeting when Meeting Scribe is free."""
+        if self.desk_current or not self.desk_queue or self.state != self.IDLE:
+            return
+        g = self.desk_queue.pop(0)
+        base = self._desk_target()
+        if not base:
+            self.desk_queue.insert(0, g)
+            return
+        key = g[0]["name"]
+        start = desk_start(key)
+        names = [p["name"] for p in g]
+        self.desk_current = key
+        self.set_status(f"Downloading desk meeting ({len(names)} part{'s' if len(names) > 1 else ''})…")
+
+        def fetch(progress):
+            DESK_CACHE.mkdir(parents=True, exist_ok=True)
+            for old in DESK_CACHE.glob("*.wav"):      # joined files are only needed until they are decoded
+                if time.time() - old.stat().st_ctime > 86400:
+                    old.unlink(missing_ok=True)
+            dst = DESK_CACHE / f"{key[:-4]}.wav"
+            with wave.open(str(dst), "wb") as out:
+                out.setnchannels(1)
+                out.setsampwidth(2)
+                out.setframerate(SR)
+                for i, n in enumerate(names, 1):
+                    progress(f"Downloading desk meeting, part {i} of {len(names)}…")
+                    data = urllib.request.urlopen(f"{base}/file/{n}?dl", timeout=60).read()
+                    with wave.open(io.BytesIO(data)) as w:
+                        if w.getframerate() != SR or w.getnchannels() != 1:
+                            raise RuntimeError(f"{n}: unexpected format")
+                        out.writeframes(w.readframes(w.getnframes()))
+            if start:
+                os.utime(dst, (start.timestamp(), start.timestamp()))
+            return dst
+
+        def fetched(dst):
+            if self.state != self.IDLE:   # a live recording started meanwhile: wait for it to finish
+                self.desk_queue.insert(0, g)
+                self.desk_current = ""
+                self._desk_refresh_dialog()
+                return
+            ok = self.transcribe_file(dst, title="Desk meeting")
+            if ok:
+                desk_mark(DESK_DONE, key)
+            else:
+                self.set_status("Couldn't start transcribing the desk meeting (models missing?)")
+                self.desk_queue.clear()
+            self.desk_current = ""
+            self._desk_refresh_dialog()
+
+        def failed(e):
+            self.desk_current = ""
+            self.set_status(f"Desk meeting download failed: {e}")
+            self._desk_refresh_dialog()
+            QTimer.singleShot(1000, self._desk_next)
+
+        job = Job(fetch)
+        job.progress.connect(self.set_status)
+        job.done.connect(fetched)
+        job.failed.connect(failed)
+        self._keep(job)
+        job.start()
+        self._desk_refresh_dialog()
+
+    def _desk_refresh_dialog(self):
+        if self.desk_dialog and self.desk_dialog.isVisible():
+            self.desk_dialog.refresh()
+
     def open_desk_recordings(self):
+        if not self.desk_dialog:
+            self.desk_dialog = DeskDialog(self)
+        self.desk_dialog.show()
+        self.desk_dialog.raise_()
+        self.desk_dialog.activateWindow()
+
+    def open_desk_page(self):
         url = self._desk_target() or self._desk_url()
         if url:
             QDesktopServices.openUrl(QUrl(url + "/"))
