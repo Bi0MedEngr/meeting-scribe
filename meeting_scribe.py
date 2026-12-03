@@ -41,7 +41,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDia
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
 
 APP_NAME = "Meeting Scribe"
-VERSION = "1.10.1"
+VERSION = "1.10.2"
 SR = 16000
 
 _HERE = Path(sys.argv[0]).resolve().parent
@@ -467,6 +467,19 @@ class Transcriber(QThread):
         try:
             segs = self.server.transcribe(wav_bytes(mix), prompt)
         except Exception as e:  # noqa: BLE001
+            if self.server.proc:
+                try:
+                    self.server.proc.wait(3)
+                except subprocess.TimeoutExpired:
+                    pass
+            if self.server.proc is None or self.server.proc.poll() is not None:
+                # whisper-server (whisper.cpp) crashes when its VAD finds no speech in a chunk ("offset 0ms is
+                # past the end of the audio"). Room audio with a steady background passes our quiet test but
+                # not the VAD, so restart the server and move on: the chunk had nothing to transcribe.
+                self.status.emit("Restarting the speech model…")
+                self.server.stop()
+                self.server.start()
+                return
             self.status.emit(f"Chunk at {fmt_clock(start / SR)} failed: {e}")
             return
         t0 = start / SR
@@ -1682,10 +1695,14 @@ class DeskDialog(QDialog):
         super().hideEvent(e)
 
     def refresh(self):
+        if self.mw.desk_downloading:   # the board serves one request at a time; a list request would wait and time out
+            return
         self.mw.desk_list(self.show_parts)
 
     def show_parts(self, parts: list[dict] | None, err: str = ""):
         if parts is None:
+            if self.groups:   # keep what we have; the board is probably busy sending a recording
+                return
             self.status.setText(err)
             return
         self.groups = desk_group(parts)
@@ -2894,6 +2911,7 @@ class MainWindow(QMainWindow):
         self.desk_kept: int | None = None   # board's count of saved sessions (resets when it reboots)
         self.desk_queue: list[list[dict]] = []   # meetings waiting their turn to be transcribed
         self.desk_current = ""                    # meeting being downloaded / transcribed
+        self.desk_downloading = False
         self.desk_state = "checking…"
         self.desk_waiting = 0                     # meetings waiting to be transcribed
         self.desk_count_timer = QTimer(self, interval=60000, timeout=self._desk_count)
@@ -3000,7 +3018,7 @@ class MainWindow(QMainWindow):
             cb(None, "Looking for the desk recorder…" if self._desk_url() else "No desk recorder set (Settings).")
             return
         req = QNetworkRequest(QUrl(url + "/list"))
-        req.setTransferTimeout(6000)
+        req.setTransferTimeout(15000)
         reply = self.desk_net.get(req)
 
         def done():
@@ -3067,6 +3085,7 @@ class MainWindow(QMainWindow):
         start = desk_start(key)
         names = [p["name"] for p in g]
         self.desk_current = key
+        self.desk_downloading = True
         self.set_status(f"Downloading desk meeting ({len(names)} part{'s' if len(names) > 1 else ''})…")
 
         def fetch(progress):
@@ -3091,6 +3110,7 @@ class MainWindow(QMainWindow):
             return dst
 
         def fetched(dst):
+            self.desk_downloading = False
             if self.state != self.IDLE:   # a live recording started meanwhile: wait for it to finish
                 self.desk_queue.insert(0, g)
                 self.desk_current = ""
@@ -3107,6 +3127,7 @@ class MainWindow(QMainWindow):
 
         def failed(e):
             self.desk_current = ""
+            self.desk_downloading = False
             self.set_status(f"Desk meeting download failed: {e}")
             self._desk_refresh_dialog()
             QTimer.singleShot(1000, self._desk_next)
