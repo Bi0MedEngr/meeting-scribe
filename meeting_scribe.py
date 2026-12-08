@@ -41,7 +41,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDia
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
 
 APP_NAME = "Meeting Scribe"
-VERSION = "1.11.1"
+VERSION = "1.12.0"
 SR = 16000
 
 _HERE = Path(sys.argv[0]).resolve().parent
@@ -2948,6 +2948,7 @@ class MainWindow(QMainWindow):
         self.desk_current = ""                    # meeting being downloaded / transcribed
         self.desk_downloading = False
         self.desk_state = "checking…"
+        self.desk_fault: bool | None = None       # board can't record (SD card missing or failing)
         self.desk_waiting = 0                     # meetings waiting to be transcribed
         self.desk_count_timer = QTimer(self, interval=60000, timeout=self._desk_count)
         self.desk_count_timer.start()
@@ -3016,6 +3017,17 @@ class MainWindow(QMainWindow):
                 self.desk_ip = ""   # look the name up again (the board may have a new address)
             return
         self.desk_fails = 0
+        # older firmware has no "fault": a bad card while enabled counts as one
+        fault = bool(st.get("fault", st.get("card") != "ok" and st.get("enabled")))
+        if fault != bool(self.desk_fault) and (self.desk_fault is not None or fault):
+            if fault:
+                self._notify("Desk recorder is NOT recording",
+                             f"SD card {st.get('card')}. Conversations at the desk won't be saved "
+                             "until the card is replaced. The board checks it again every 10 min.",
+                             QSystemTrayIcon.Warning, ms=15000, kind="desk")
+            else:
+                self._notify("Desk recorder is listening again", "The SD card checks out.", ms=6000, kind="desk")
+        self.desk_fault = fault
         if st.get("card") != "ok":
             self.desk_state = f"SD card {st.get('card')}"
         elif st.get("recording"):
@@ -3101,7 +3113,12 @@ class MainWindow(QMainWindow):
         n = self.desk_waiting
         self.tray_desk.setText(f"Desk Recordings: {n} to transcribe · {self.desk_state}" if n
                                else f"Desk Recordings: {self.desk_state}")
-        self.desk_btn.setText(f"Desk recordings ({n})" if n else "Desk recordings")
+        label = f"Desk recordings ({n})" if n else "Desk recordings"
+        if self.desk_fault:
+            label += " · NOT RECORDING"
+        self.desk_btn.setText(label)
+        self.desk_btn.setStyleSheet("color: #d93025; font-weight: 600;" if self.desk_fault else "")
+        self.desk_btn.setToolTip(f"Desk recorder: {self.desk_state}")
 
     def desk_set_waiting(self, parts: list[dict]):
         self.desk_waiting = len(desk_pending(desk_group(parts)))
