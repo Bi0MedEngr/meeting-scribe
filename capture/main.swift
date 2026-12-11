@@ -127,6 +127,8 @@ final class Sink {
     var levelDB: Double = -100
     var gotFirst = false
     var muted = false     // only touched on `queue`; muted audio is written as silence to keep alignment
+    var zeroRun: Int64 = 0      // consecutive exact-zero samples while unmuted (macOS blocking the mic)
+    var zeroWarned = false
 
     init(name: String, url: URL) {
         self.name = name
@@ -196,6 +198,16 @@ final class Sink {
         }
         pcm.withUnsafeBufferPointer { handle.write(Data(buffer: $0)) }
         written += Int64(n)
+        // A real mic is never exactly zero; 5 s of pure zeros means macOS is withholding it.
+        if name == "mic" {
+            if sumSq == 0 {
+                zeroRun += Int64(n)
+                if !zeroWarned && zeroRun >= Int64(outRate * 5) { zeroWarned = true; emit(["event": "mic_silent"]) }
+            } else {
+                if zeroWarned { emit(["event": "mic_ok"]) }
+                zeroRun = 0; zeroWarned = false
+            }
+        }
         let rms = sqrt(sumSq / Double(n))
         levelDB = rms > 1e-6 ? 20 * log10(rms) : -100
     }
@@ -389,6 +401,20 @@ var sys: SystemCapture? = nil
 
 // Mic first: opening a Bluetooth headset's mic switches its output rate, so let that settle before
 // the system tap reads its format.
+// Ask for the microphone the proper way. Without this, a background-launched app can be refused
+// silently (no prompt) and AVAudioEngine then delivers nothing but zeros.
+if wantMic {
+    var status = AVCaptureDevice.authorizationStatus(for: .audio)
+    if status == .notDetermined {
+        let sem = DispatchSemaphore(value: 0)
+        AVCaptureDevice.requestAccess(for: .audio) { _ in sem.signal() }
+        _ = sem.wait(timeout: .now() + 120)
+        status = AVCaptureDevice.authorizationStatus(for: .audio)
+    }
+    if status == .denied || status == .restricted {
+        emit(["event": "mic_denied"])
+    }
+}
 if wantMic {
     let m = MicCapture(sink: micSink, uid: micUID)
     do { try m.start(); mic = m } catch {

@@ -41,7 +41,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDia
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
 
 APP_NAME = "Meeting Scribe"
-VERSION = "1.12.0"
+VERSION = "1.12.1"
 SR = 16000
 
 _HERE = Path(sys.argv[0]).resolve().parent
@@ -2298,6 +2298,7 @@ class MainWindow(QMainWindow):
         self.tabs.setCurrentIndex(0)
         self._set_state(self.STARTING)
 
+        self._mic_warned = False
         self.capture = Capture()
         self.capture.level.connect(self._levels)
         self.capture.event.connect(self._capture_event)
@@ -2345,6 +2346,32 @@ class MainWindow(QMainWindow):
                 self.stop_recording()
         elif ev == "warning":
             self.set_status(f"Warning: {d.get('msg')}")
+        elif ev in ("mic_denied", "mic_silent"):
+            self._mic_blocked(ev)
+        elif ev == "mic_ok":
+            self.set_status("Microphone is picking up sound again")
+
+    MIC_SETTINGS_URL = "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
+
+    def _mic_blocked(self, ev: str):
+        """macOS is withholding the mic (after a rebuild the ad-hoc signature changes and the old
+        grant no longer applies). Say so loudly; the recording keeps going for the other side."""
+        if getattr(self, "_mic_warned", False):
+            return
+        self._mic_warned = True
+        why = ("macOS has denied Meeting Scribe the microphone." if ev == "mic_denied" else
+               "Your microphone is recording pure silence, so macOS is probably blocking Meeting Scribe.")
+        self.set_status("Warning: your microphone is not being recorded")
+        self._notify(APP_NAME, "Your microphone is NOT being recorded", QSystemTrayIcon.Warning, 8000)
+        box = QMessageBox(QMessageBox.Warning, APP_NAME,
+                          f"{why}\n\nYour side of this meeting is not being captured (the other side still is).\n\n"
+                          "Turn Meeting Scribe on in System Settings → Privacy & Security → Microphone, "
+                          "then stop and restart the recording.", QMessageBox.Ok, self)
+        open_btn = box.addButton("Open Microphone Settings", QMessageBox.ActionRole)
+        box.setWindowModality(Qt.NonModal)
+        box.buttonClicked.connect(lambda b: b is open_btn and QDesktopServices.openUrl(QUrl(self.MIC_SETTINGS_URL)))
+        box.show()
+        box.raise_()
 
     def _transcriber_status(self, s: str):
         self._tstatus = s
